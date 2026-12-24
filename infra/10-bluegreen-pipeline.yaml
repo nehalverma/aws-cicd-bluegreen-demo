@@ -1,0 +1,391 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: 'Demo 3 - Forma & Found: GitHub -> CodeBuild -> ECR -> CodeDeploy ECS/Fargate blue/green on ALB (classroom demo, incurs AWS costs)'
+Parameters:
+  GitHubConnectionArn:
+    Type: String
+    Description: 'Available AWS CodeConnections connection ARN authorized for the GitHub repository.'
+    AllowedPattern: '^arn:aws(-[a-z]+)?:code(connections|star-connections):[a-z0-9-]+:[0-9]{12}:connection/.+$'
+  GitHubRepository:
+    Type: String
+    Default: nehalverma/aws-cicd-bluegreen-demo
+  GitHubBranch:
+    Type: String
+    Default: main
+  InitialImageUri:
+    Type: String
+    Description: 'Existing image URI in ECR, tagged and pushed BEFORE creating this stack (see README).'
+  EcrRepositoryUri:
+    Type: String
+    Description: 'ECR repository URI from 00-ecr.yaml output.'
+  TestListenerCidr:
+    Type: String
+    Default: 0.0.0.0/0
+    Description: 'CIDR allowed to browse preview on port 9000; restrict to your public IP /32 for safer demo.'
+Resources:
+  DemoVpc:
+    Type: AWS::EC2::VPC
+    Properties:
+      CidrBlock: 10.73.0.0/16
+      EnableDnsSupport: true
+      EnableDnsHostnames: true
+      Tags: [{Key: Name, Value: demo3-forma-vpc}]
+  InternetGateway:
+    Type: AWS::EC2::InternetGateway
+  GatewayAttach:
+    Type: AWS::EC2::VPCGatewayAttachment
+    Properties:
+      InternetGatewayId: !Ref InternetGateway
+      VpcId: !Ref DemoVpc
+  PublicSubnetA:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref DemoVpc
+      CidrBlock: 10.73.10.0/24
+      AvailabilityZone: !Select [0, !GetAZs '']
+      MapPublicIpOnLaunch: true
+  PublicSubnetB:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref DemoVpc
+      CidrBlock: 10.73.20.0/24
+      AvailabilityZone: !Select [1, !GetAZs '']
+      MapPublicIpOnLaunch: true
+  PublicRouteTable:
+    Type: AWS::EC2::RouteTable
+    Properties: {VpcId: !Ref DemoVpc}
+  PublicRoute:
+    Type: AWS::EC2::Route
+    DependsOn: GatewayAttach
+    Properties:
+      RouteTableId: !Ref PublicRouteTable
+      DestinationCidrBlock: 0.0.0.0/0
+      GatewayId: !Ref InternetGateway
+  RouteA:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties: {SubnetId: !Ref PublicSubnetA, RouteTableId: !Ref PublicRouteTable}
+  RouteB:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties: {SubnetId: !Ref PublicSubnetB, RouteTableId: !Ref PublicRouteTable}
+  LoadBalancerSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: Demo 3 HTTP and restricted test listener ingress
+      VpcId: !Ref DemoVpc
+      SecurityGroupIngress:
+        - {IpProtocol: tcp, FromPort: 80, ToPort: 80, CidrIp: 0.0.0.0/0}
+        - IpProtocol: tcp
+          FromPort: 9000
+          ToPort: 9000
+          CidrIp: !Ref TestListenerCidr
+  TaskSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: ECS 8080 only from ALB
+      VpcId: !Ref DemoVpc
+      SecurityGroupIngress:
+        - IpProtocol: tcp
+          FromPort: 8080
+          ToPort: 8080
+          SourceSecurityGroupId: !Ref LoadBalancerSecurityGroup
+  StorefrontLoadBalancer:
+    Type: AWS::ElasticLoadBalancingV2::LoadBalancer
+    Properties:
+      Scheme: internet-facing
+      Type: application
+      SecurityGroups: [!Ref LoadBalancerSecurityGroup]
+      Subnets: [!Ref PublicSubnetA, !Ref PublicSubnetB]
+  BlueTargetGroup:
+    Type: AWS::ElasticLoadBalancingV2::TargetGroup
+    Properties:
+      Name: demo3-forma-blue
+      Port: 8080
+      Protocol: HTTP
+      TargetType: ip
+      VpcId: !Ref DemoVpc
+      HealthCheckEnabled: true
+      HealthCheckProtocol: HTTP
+      HealthCheckPath: /healthz
+      HealthCheckIntervalSeconds: 15
+      HealthCheckTimeoutSeconds: 5
+      HealthyThresholdCount: 2
+      UnhealthyThresholdCount: 2
+      Matcher: {HttpCode: '200'}
+  GreenTargetGroup:
+    Type: AWS::ElasticLoadBalancingV2::TargetGroup
+    Properties:
+      Name: demo3-forma-green
+      Port: 8080
+      Protocol: HTTP
+      TargetType: ip
+      VpcId: !Ref DemoVpc
+      HealthCheckEnabled: true
+      HealthCheckProtocol: HTTP
+      HealthCheckPath: /healthz
+      HealthCheckIntervalSeconds: 15
+      HealthCheckTimeoutSeconds: 5
+      HealthyThresholdCount: 2
+      UnhealthyThresholdCount: 2
+      Matcher: {HttpCode: '200'}
+  ProductionListener:
+    Type: AWS::ElasticLoadBalancingV2::Listener
+    Properties:
+      LoadBalancerArn: !Ref StorefrontLoadBalancer
+      Port: 80
+      Protocol: HTTP
+      DefaultActions: [{Type: forward, TargetGroupArn: !Ref BlueTargetGroup}]
+  TestListener:
+    Type: AWS::ElasticLoadBalancingV2::Listener
+    Properties:
+      LoadBalancerArn: !Ref StorefrontLoadBalancer
+      Port: 9000
+      Protocol: HTTP
+      DefaultActions: [{Type: forward, TargetGroupArn: !Ref GreenTargetGroup}]
+  AppLogs:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub '/ecs/${AWS::StackName}/storefront'
+      RetentionInDays: 7
+  BuildLogs:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub '/aws/codebuild/${AWS::StackName}-build'
+      RetentionInDays: 7
+  TaskExecutionRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: {Service: ecs-tasks.amazonaws.com}
+            Action: sts:AssumeRole
+      ManagedPolicyArns: [arn:aws:iam::aws:policy/service-role/AmazonECSTaskExecutionRolePolicy]
+  StorefrontTaskDefinition:
+    Type: AWS::ECS::TaskDefinition
+    Properties:
+      Family: demo3-forma-found
+      NetworkMode: awsvpc
+      RequiresCompatibilities: [FARGATE]
+      Cpu: '256'
+      Memory: '512'
+      ExecutionRoleArn: !GetAtt TaskExecutionRole.Arn
+      ContainerDefinitions:
+        - Name: storefront
+          Image: !Ref InitialImageUri
+          Essential: true
+          PortMappings: [{ContainerPort: 8080, Protocol: tcp}]
+          Environment: [{Name: APP_VERSION, Value: 'v1-initial'}, {Name: DEMO_FAIL_HEALTH, Value: '0'}]
+          LogConfiguration:
+            LogDriver: awslogs
+            Options:
+              awslogs-group: !Ref AppLogs
+              awslogs-region: !Ref AWS::Region
+              awslogs-stream-prefix: storefront
+  StorefrontCluster:
+    Type: AWS::ECS::Cluster
+    Properties:
+      ClusterName: !Sub '${AWS::StackName}-cluster'
+  StorefrontService:
+    Type: AWS::ECS::Service
+    DependsOn: [ProductionListener, PublicRoute, RouteA, RouteB]
+    Properties:
+      Cluster: !Ref StorefrontCluster
+      ServiceName: storefront
+      LaunchType: FARGATE
+      DeploymentController: {Type: CODE_DEPLOY}
+      DesiredCount: 1
+      HealthCheckGracePeriodSeconds: 45
+      TaskDefinition: !Ref StorefrontTaskDefinition
+      NetworkConfiguration:
+        AwsvpcConfiguration:
+          AssignPublicIp: ENABLED
+          Subnets: [!Ref PublicSubnetA, !Ref PublicSubnetB]
+          SecurityGroups: [!Ref TaskSecurityGroup]
+      LoadBalancers:
+        - ContainerName: storefront
+          ContainerPort: 8080
+          TargetGroupArn: !Ref BlueTargetGroup
+  CodeDeployRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: {Service: codedeploy.amazonaws.com}
+            Action: sts:AssumeRole
+      ManagedPolicyArns: [arn:aws:iam::aws:policy/AWSCodeDeployRoleForECS]
+  CodeDeployApplication:
+    Type: AWS::CodeDeploy::Application
+    Properties:
+      ApplicationName: !Sub '${AWS::StackName}-deploy'
+      ComputePlatform: ECS
+  CodeDeployDeploymentGroup:
+    Type: AWS::CodeDeploy::DeploymentGroup
+    DependsOn: StorefrontService
+    Properties:
+      ApplicationName: !Ref CodeDeployApplication
+      DeploymentGroupName: storefront-bluegreen
+      ServiceRoleArn: !GetAtt CodeDeployRole.Arn
+      DeploymentConfigName: CodeDeployDefault.ECSAllAtOnce
+      DeploymentStyle: {DeploymentType: BLUE_GREEN, DeploymentOption: WITH_TRAFFIC_CONTROL}
+      AutoRollbackConfiguration:
+        Enabled: true
+        Events: [DEPLOYMENT_FAILURE, DEPLOYMENT_STOP_ON_ALARM]
+      BlueGreenDeploymentConfiguration:
+        TerminateBlueInstancesOnDeploymentSuccess:
+          Action: TERMINATE
+          TerminationWaitTimeInMinutes: 5
+      ECSServices:
+        - ClusterName: !Ref StorefrontCluster
+          ServiceName: storefront
+      LoadBalancerInfo:
+        TargetGroupPairInfoList:
+          - TargetGroups: [{Name: !GetAtt BlueTargetGroup.TargetGroupName}, {Name: !GetAtt GreenTargetGroup.TargetGroupName}]
+            ProdTrafficRoute: {ListenerArns: [!Ref ProductionListener]}
+            TestTrafficRoute: {ListenerArns: [!Ref TestListener]}
+  ArtifactBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      BucketEncryption:
+        ServerSideEncryptionConfiguration: [{ServerSideEncryptionByDefault: {SSEAlgorithm: AES256}}]
+      LifecycleConfiguration:
+        Rules: [{Status: Enabled, ExpirationInDays: 10}]
+  BuildRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: {Service: codebuild.amazonaws.com}
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: build-ecr-logs
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - {Effect: Allow, Action: [ecr:GetAuthorizationToken], Resource: '*'}
+              - Effect: Allow
+                Action: [ecr:BatchCheckLayerAvailability, ecr:CompleteLayerUpload, ecr:GetDownloadUrlForLayer, ecr:InitiateLayerUpload, ecr:PutImage, ecr:UploadLayerPart, ecr:BatchGetImage]
+                Resource: !ImportValue Demo3StorefrontEcrArn
+              - {Effect: Allow, Action: [logs:CreateLogStream, logs:PutLogEvents], Resource: !GetAtt BuildLogs.Arn}
+              - {Effect: Allow, Action: [s3:GetObject, s3:PutObject], Resource: !Sub '${ArtifactBucket.Arn}/*'}
+  BuildProject:
+    Type: AWS::CodeBuild::Project
+    Properties:
+      Name: !Sub '${AWS::StackName}-build'
+      ServiceRole: !GetAtt BuildRole.Arn
+      Artifacts: {Type: CODEPIPELINE}
+      Source: {Type: CODEPIPELINE, BuildSpec: buildspec.yml}
+      Environment:
+        Type: LINUX_CONTAINER
+        ComputeType: BUILD_GENERAL1_SMALL
+        Image: aws/codebuild/standard:7.0
+        PrivilegedMode: true
+        EnvironmentVariables:
+          - {Name: ECR_REPOSITORY_URI, Value: !Ref EcrRepositoryUri}
+          - {Name: EXECUTION_ROLE_ARN, Value: !GetAtt TaskExecutionRole.Arn}
+          - {Name: APP_LOG_GROUP_NAME, Value: !Ref AppLogs}
+      LogsConfig:
+        CloudWatchLogs:
+          Status: ENABLED
+          GroupName: !Ref BuildLogs
+  PipelineRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: {Service: codepipeline.amazonaws.com}
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: pipeline-artifacts-codebuild-ecs
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: [s3:GetObject, s3:GetObjectVersion, s3:PutObject, s3:GetBucketVersioning, s3:GetBucketLocation]
+                Resource: [!GetAtt ArtifactBucket.Arn, !Sub '${ArtifactBucket.Arn}/*']
+              - Effect: Allow
+                Action: [codebuild:StartBuild, codebuild:BatchGetBuilds]
+                Resource: !GetAtt BuildProject.Arn
+              - Effect: Allow
+                Action: [codestar-connections:UseConnection, codeconnections:UseConnection]
+                Resource: !Ref GitHubConnectionArn
+              - Effect: Allow
+                Action: [codedeploy:CreateDeployment, codedeploy:GetDeployment, codedeploy:GetApplication, codedeploy:GetApplicationRevision, codedeploy:GetDeploymentGroup, codedeploy:GetDeploymentConfig, codedeploy:RegisterApplicationRevision]
+                Resource: '*'
+              - Effect: Allow
+                Action: [ecs:RegisterTaskDefinition, ecs:DescribeTaskDefinition, ecs:UpdateService, ecs:DescribeServices, ecs:ListTasks, ecs:DescribeTasks, ecs:TagResource]
+                Resource: '*'
+              - Effect: Allow
+                Action: iam:PassRole
+                Resource: !GetAtt TaskExecutionRole.Arn
+  StorefrontPipeline:
+    Type: AWS::CodePipeline::Pipeline
+    DependsOn: CodeDeployDeploymentGroup
+    Properties:
+      Name: !Sub '${AWS::StackName}-pipeline'
+      RoleArn: !GetAtt PipelineRole.Arn
+      ArtifactStore: {Type: S3, Location: !Ref ArtifactBucket}
+      PipelineType: V1
+      Stages:
+        - Name: Source
+          Actions:
+            - Name: GitHub
+              ActionTypeId: {Category: Source, Owner: AWS, Provider: CodeStarSourceConnection, Version: '1'}
+              Configuration:
+                ConnectionArn: !Ref GitHubConnectionArn
+                FullRepositoryId: !Ref GitHubRepository
+                BranchName: !Ref GitHubBranch
+                DetectChanges: true
+                OutputArtifactFormat: CODE_ZIP
+              OutputArtifacts: [{Name: SourceArtifact}]
+              RunOrder: 1
+        - Name: Build
+          Actions:
+            - Name: TestAndPackage
+              ActionTypeId: {Category: Build, Owner: AWS, Provider: CodeBuild, Version: '1'}
+              Configuration: {ProjectName: !Ref BuildProject}
+              InputArtifacts: [{Name: SourceArtifact}]
+              OutputArtifacts: [{Name: BuildArtifact}]
+              RunOrder: 1
+        - Name: Deploy
+          Actions:
+            - Name: BlueGreenRelease
+              ActionTypeId: {Category: Deploy, Owner: AWS, Provider: CodeDeployToECS, Version: '1'}
+              Configuration:
+                ApplicationName: !Ref CodeDeployApplication
+                DeploymentGroupName: !Ref CodeDeployDeploymentGroup
+                TaskDefinitionTemplateArtifact: BuildArtifact
+                TaskDefinitionTemplatePath: taskdef.json
+                AppSpecTemplateArtifact: BuildArtifact
+                AppSpecTemplatePath: appspec.yaml
+                Image1ArtifactName: BuildArtifact
+                Image1ContainerName: IMAGE1_NAME
+              InputArtifacts: [{Name: BuildArtifact}]
+              RunOrder: 1
+Outputs:
+  WebsiteUrl:
+    Description: Production website, running on HTTP port 80
+    Value: !Sub 'http://${StorefrontLoadBalancer.DNSName}'
+  PreviewUrl:
+    Description: Test listener (may be empty until green task is healthy)
+    Value: !Sub 'http://${StorefrontLoadBalancer.DNSName}:9000'
+  PipelineName:
+    Value: !Ref StorefrontPipeline
+  ClusterName:
+    Value: !Ref StorefrontCluster
+  CodeDeployApplicationName:
+    Value: !Ref CodeDeployApplication
+  CodeDeployDeploymentGroupName:
+    Value: !Ref CodeDeployDeploymentGroup
+  ArtifactBucketName:
+    Value: !Ref ArtifactBucket

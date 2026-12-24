@@ -1,0 +1,22 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: 'Demo 3 bootstrap: create a private ECR repository for the storefront image.'
+Resources:
+  StorefrontRepository:
+    Type: AWS::ECR::Repository
+    Properties:
+      RepositoryName: demo3-forma-found
+      ImageTagMutability: MUTABLE
+      ImageScanningConfiguration:
+        ScanOnPush: true
+      LifecyclePolicy:
+        LifecyclePolicyText: '{"rules":[{"rulePriority":1,"description":"Keep last 15 images","selection":{"tagStatus":"any","countType":"imageCountMoreThan","countNumber":15},"action":{"type":"expire"}}]}'
+Outputs:
+  RepositoryUri:
+    Description: Use this URI when building/pushing the initial image, and as main stack parameter.
+    Value: !GetAtt StorefrontRepository.RepositoryUri
+    Export:
+      Name: Demo3StorefrontEcrUri
+  RepositoryArn:
+    Value: !GetAtt StorefrontRepository.Arn
+    Export:
+      Name: Demo3StorefrontEcrArn
