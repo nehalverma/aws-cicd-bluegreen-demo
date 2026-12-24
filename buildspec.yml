@@ -1,0 +1,14 @@
+version: 0.2
+phases:
+  install:
+    commands:
+      - echo 'No application dependencies to install (Python standard library only).'
+  build:
+    commands:
+      - python3 -m unittest discover -s tests -v
+      - bash infra/build_and_push.sh
+artifacts:
+  files:
+    - imageDetail.json
+    - taskdef.json
+    - appspec.yaml
